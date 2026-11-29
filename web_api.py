@@ -24,6 +24,11 @@ from aiohttp import web
 
 TELEGRAM_BOT_KEY = web.AppKey("telegram_bot", object)
 log = logging.getLogger("creditlog.web_api")
+_INTL_PHONE_RE = re.compile(r"^\+[1-9]\d{7,12}$")
+
+
+def _normalize_phone(value):
+    return re.sub(r"[\s-]+", "", str(value or "").strip())
 
 
 def _json(status, **body):
@@ -494,9 +499,17 @@ def register_web_routes(app, service):
             return _json(400, success=False, message="A valid product and quantity are required.")
         name = str(body.get("customerName", body.get("name", ""))).strip()[:160]
         email = str(body.get("customerEmail", body.get("email", ""))).strip().lower()[:254]
-        phone = str(body.get("customerPhone", body.get("phone", ""))).strip()[:40]
+        phone = _normalize_phone(body.get("customerPhone", body.get("phone", "")))[:40]
         if not name or "@" not in email or len(email) > 254:
             return _json(422, success=False, message="A name and valid email address are required.")
+        if not _INTL_PHONE_RE.fullmatch(phone):
+            return _json(422, success=False, message="Phone number must start with + and country code (8-13 numeric digits, e.g. +2348123456789).")
+        delivery_channel = str(body.get("deliveryChannel", "Email")).strip()[:40] or "Email"
+        delivery_contact = str(body.get("deliveryContact", "")).strip()[:254]
+        if delivery_channel.lower() == "whatsapp" and delivery_contact:
+            delivery_contact = _normalize_phone(delivery_contact)[:254]
+            if not _INTL_PHONE_RE.fullmatch(delivery_contact):
+                return _json(422, success=False, message="WhatsApp number must start with + and country code (8-13 numeric digits, e.g. +2348123456789).")
         if not 1 <= quantity <= 100:
             return _json(422, success=False, message="Quantity must be between 1 and 100.")
         row = service["db"].execute("SELECT * FROM products WHERE id=? AND active=1 AND COALESCE(delisted, 0)=0", (product_id,)).fetchone()
@@ -524,8 +537,8 @@ def register_web_routes(app, service):
         cur = service["db"].execute(
             "INSERT INTO orders(user_id,product_id,product_name,price,quantity,payment_method,status,customer_name,customer_email,customer_phone,delivery_channel,web_order_token_hash,web_currency,customer_notes,web_plan,delivery_contact) VALUES(?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (0, product_id, row["name"], total, quantity, method, name, email, phone,
-             str(body.get("deliveryChannel", "Email"))[:40], hashlib.sha256(token.encode()).hexdigest(),
-             str(body.get("currency", "NGN")).upper(), str(body.get("productSpecificInfo", ""))[:2000] + ("\n" + str(body.get("notes", ""))[:2000] if body.get("notes") else ""), duration, str(body.get("deliveryContact", ""))[:254]),
+             delivery_channel, hashlib.sha256(token.encode()).hexdigest(),
+             str(body.get("currency", "NGN")).upper(), str(body.get("productSpecificInfo", ""))[:2000] + ("\n" + str(body.get("notes", ""))[:2000] if body.get("notes") else ""), duration, delivery_contact),
         )
         order_id = int(cur.lastrowid)
         order = service["db"].execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()

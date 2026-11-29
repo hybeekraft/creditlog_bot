@@ -5285,7 +5285,8 @@ class TestRetailCrawlerAndDeduplication(unittest.IsolatedAsyncioTestCase):
             try:
                 res = await client.post("/api/orders/create", headers={"X-CreditLog-Backend-Secret": "test-web-secret"}, json={
                     "productId": pid_api, "quantity": 1, "customerName": "Buyer",
-                    "customerEmail": "buyer@example.com", "gateway": "bachs", "currency": "USD",
+                    "customerEmail": "buyer@example.com", "customerPhone": "+2348000000000",
+                    "gateway": "bachs", "currency": "USD",
                 })
                 self.assertEqual(res.status, 409)
             finally:
@@ -5430,7 +5431,8 @@ class TestRetailCrawlerAndDeduplication(unittest.IsolatedAsyncioTestCase):
 
                 res_ord = await client.post("/api/orders/create", headers={"X-CreditLog-Backend-Secret": "test-web-secret"}, json={
                     "productId": pid_redeem, "quantity": 10, "customerName": "Bulk Buyer",
-                    "customerEmail": "bulk@example.com", "gateway": "binance", "currency": "USD",
+                    "customerEmail": "bulk@example.com", "customerPhone": "+2348000000000",
+                    "gateway": "binance", "currency": "USD",
                 })
                 d_ord = await res_ord.json()
                 self.assertEqual(res_ord.status, 201)
@@ -5560,6 +5562,47 @@ class TestRetailCrawlerAndDeduplication(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any(item["botProductId"] == legacy_id_now for item in data.get("data", [])))
             finally:
                 await client.close()
+
+    async def test_web_api_phone_validation_requires_plus_country_code_and_max_13_digits(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from web_api import register_web_routes
+
+        pid = bot.db.execute(
+            "INSERT INTO products(name, description, price, active, delivery_type) VALUES('Phone Check Item', 'Desc', 1000, 1, 'manual')"
+        ).lastrowid
+        bot.db.commit()
+        app = web.Application()
+        with patch.dict(os.environ, {"CREDITLOG_BACKEND_SECRET": "test-web-secret"}):
+            register_web_routes(app, vars(bot))
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                base = {
+                    "productId": pid, "quantity": 1, "customerName": "Phone Buyer",
+                    "customerEmail": "phonebuyer@example.com", "gateway": "binance", "currency": "USD",
+                }
+                for bad in ("", "08000000000", "2348000000000", "+034800000000", "+2341234", "+23480000000001", "+234800abc000"):
+                    res = await client.post("/api/orders/create", headers={"X-CreditLog-Backend-Secret": "test-web-secret"}, json={**base, "customerPhone": bad})
+                    self.assertEqual(res.status, 422, f"Expected 422 for phone {bad!r}")
+
+                wa_bad = await client.post("/api/orders/create", headers={"X-CreditLog-Backend-Secret": "test-web-secret"}, json={
+                    **base, "customerPhone": "+2348000000000", "deliveryChannel": "WhatsApp", "deliveryContact": "2348001112222",
+                })
+                self.assertEqual(wa_bad.status, 422)
+
+                good = await client.post("/api/orders/create", headers={"X-CreditLog-Backend-Secret": "test-web-secret"}, json={
+                    **base, "customerPhone": "+234 800-000-0000", "deliveryChannel": "WhatsApp", "deliveryContact": "+234 800-111-2222",
+                })
+                self.assertEqual(good.status, 201)
+                data = await good.json()
+                self.assertEqual(data["order"]["customerPhone"], "+2348000000000")
+                self.assertEqual(data["order"]["deliveryContact"], "+2348001112222")
+            finally:
+                await client.close()
+                bot.db.execute("DELETE FROM orders WHERE product_id=?", (pid,))
+                bot.db.execute("DELETE FROM products WHERE id=?", (pid,))
+                bot.db.commit()
 
 
 if __name__ == "__main__":
