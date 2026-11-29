@@ -21,14 +21,36 @@ from pathlib import Path
 from urllib.parse import quote as url_quote
 
 from aiohttp import web
+import phonenumbers
+from phonenumbers import PhoneNumberFormat, ValidationResult
 
 TELEGRAM_BOT_KEY = web.AppKey("telegram_bot", object)
 log = logging.getLogger("creditlog.web_api")
-_INTL_PHONE_RE = re.compile(r"^\+[1-9]\d{7,12}$")
 
 
-def _normalize_phone(value):
-    return re.sub(r"[\s-]+", "", str(value or "").strip())
+def _validate_international_phone(raw_value, field_label="Phone number"):
+    raw = str(raw_value or "").strip()
+    if not raw:
+        return "", f"{field_label} is required."
+    if re.search(r"[A-Za-z]", raw):
+        return "", f"{field_label} must contain digits only."
+    if not raw.startswith("+"):
+        return "", f"{field_label} must include '+' and international country code."
+    try:
+        parsed = phonenumbers.parse(raw, None)
+    except phonenumbers.NumberParseException:
+        return "", f"{field_label} is not a valid international phone number."
+    if not phonenumbers.is_possible_number(parsed):
+        reason = phonenumbers.is_possible_number_with_reason(parsed)
+        reasons = {
+            ValidationResult.TOO_SHORT: f"{field_label} is too short for the selected country.",
+            ValidationResult.TOO_LONG: f"{field_label} is too long for the selected country.",
+            ValidationResult.INVALID_COUNTRY_CODE: f"{field_label} has an invalid country code.",
+        }
+        return "", reasons.get(reason, f"{field_label} length is invalid for the selected country.")
+    if not phonenumbers.is_valid_number(parsed):
+        return "", f"{field_label} has a possible length but is not a valid phone number."
+    return phonenumbers.format_number(parsed, PhoneNumberFormat.E164), ""
 
 
 def _json(status, **body):
@@ -499,17 +521,17 @@ def register_web_routes(app, service):
             return _json(400, success=False, message="A valid product and quantity are required.")
         name = str(body.get("customerName", body.get("name", ""))).strip()[:160]
         email = str(body.get("customerEmail", body.get("email", ""))).strip().lower()[:254]
-        phone = _normalize_phone(body.get("customerPhone", body.get("phone", "")))[:40]
         if not name or "@" not in email or len(email) > 254:
             return _json(422, success=False, message="A name and valid email address are required.")
-        if not _INTL_PHONE_RE.fullmatch(phone):
-            return _json(422, success=False, message="Phone number must start with + and country code (8-13 numeric digits, e.g. +2348123456789).")
+        phone, phone_err = _validate_international_phone(body.get("customerPhone", body.get("phone", "")), "Phone number")
+        if phone_err:
+            return _json(422, success=False, message=phone_err)
         delivery_channel = str(body.get("deliveryChannel", "Email")).strip()[:40] or "Email"
         delivery_contact = str(body.get("deliveryContact", "")).strip()[:254]
         if delivery_channel.lower() == "whatsapp" and delivery_contact:
-            delivery_contact = _normalize_phone(delivery_contact)[:254]
-            if not _INTL_PHONE_RE.fullmatch(delivery_contact):
-                return _json(422, success=False, message="WhatsApp number must start with + and country code (8-13 numeric digits, e.g. +2348123456789).")
+            delivery_contact, wa_err = _validate_international_phone(delivery_contact, "WhatsApp number")
+            if wa_err:
+                return _json(422, success=False, message=wa_err)
         if not 1 <= quantity <= 100:
             return _json(422, success=False, message="Quantity must be between 1 and 100.")
         row = service["db"].execute("SELECT * FROM products WHERE id=? AND active=1 AND COALESCE(delisted, 0)=0", (product_id,)).fetchone()

@@ -5563,7 +5563,7 @@ class TestRetailCrawlerAndDeduplication(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.close()
 
-    async def test_web_api_phone_validation_requires_plus_country_code_and_max_13_digits(self):
+    async def test_web_api_phone_validation_international_e164_per_country(self):
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer
         from web_api import register_web_routes
@@ -5582,22 +5582,31 @@ class TestRetailCrawlerAndDeduplication(unittest.IsolatedAsyncioTestCase):
                     "productId": pid, "quantity": 1, "customerName": "Phone Buyer",
                     "customerEmail": "phonebuyer@example.com", "gateway": "binance", "currency": "USD",
                 }
-                for bad in ("", "08000000000", "2348000000000", "+034800000000", "+2341234", "+23480000000001", "+234800abc000"):
+                for bad in (
+                    "", "08000000000", "2348000000000", "+034800000000",
+                    "+2341234", "+234801234567899", "+234800abc000",
+                    "+99912345678", "+2341000000000", "+447700900077",
+                ):
                     res = await client.post("/api/orders/create", headers={"X-CreditLog-Backend-Secret": "test-web-secret"}, json={**base, "customerPhone": bad})
                     self.assertEqual(res.status, 422, f"Expected 422 for phone {bad!r}")
 
                 wa_bad = await client.post("/api/orders/create", headers={"X-CreditLog-Backend-Secret": "test-web-secret"}, json={
-                    **base, "customerPhone": "+2348000000000", "deliveryChannel": "WhatsApp", "deliveryContact": "2348001112222",
+                    **base, "customerPhone": "+2348012345678", "deliveryChannel": "WhatsApp", "deliveryContact": "2348001112222",
                 })
                 self.assertEqual(wa_bad.status, 422)
 
-                good = await client.post("/api/orders/create", headers={"X-CreditLog-Backend-Secret": "test-web-secret"}, json={
-                    **base, "customerPhone": "+234 800-000-0000", "deliveryChannel": "WhatsApp", "deliveryContact": "+234 800-111-2222",
-                })
-                self.assertEqual(good.status, 201)
-                data = await good.json()
-                self.assertEqual(data["order"]["customerPhone"], "+2348000000000")
-                self.assertEqual(data["order"]["deliveryContact"], "+2348001112222")
+                for raw_phone, raw_wa, expected_phone, expected_wa in (
+                    ("+234 800-000-0000", "+234 800-111-2222", "+2348000000000", "+2348001112222"),
+                    ("+44 7712 345678", "+1 (415) 555-2671", "+447712345678", "+14155552671"),
+                    ("+62 812-3456-78901", "+49 1512 3456789", "+62812345678901", "+4915123456789"),
+                ):
+                    good = await client.post("/api/orders/create", headers={"X-CreditLog-Backend-Secret": "test-web-secret"}, json={
+                        **base, "customerPhone": raw_phone, "deliveryChannel": "WhatsApp", "deliveryContact": raw_wa,
+                    })
+                    self.assertEqual(good.status, 201, f"Expected 201 for {raw_phone!r} / {raw_wa!r}")
+                    data = await good.json()
+                    self.assertEqual(data["order"]["customerPhone"], expected_phone)
+                    self.assertEqual(data["order"]["deliveryContact"], expected_wa)
             finally:
                 await client.close()
                 bot.db.execute("DELETE FROM orders WHERE product_id=?", (pid,))
