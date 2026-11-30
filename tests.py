@@ -5613,6 +5613,172 @@ class TestRetailCrawlerAndDeduplication(unittest.IsolatedAsyncioTestCase):
                 bot.db.execute("DELETE FROM products WHERE id=?", (pid,))
                 bot.db.commit()
 
+    async def test_web_api_full_bot_and_reseller_settings_management(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from web_api import register_web_routes
+
+        pid = bot.db.execute(
+            "INSERT INTO products(name, description, price, active, delivery_type) VALUES('Bulk Settings Test SKU', 'Desc', 2000, 1, 'manual')"
+        ).lastrowid
+        bot.db.commit()
+
+        saved_keys = [
+            "profit_margin", "usd_ngn_rate", "bachs_enabled", "bachs_base_url",
+            "bachs_currency", "bachs_callback_url", "bachs_api_key", "fsub_channels",
+            "fsub_enabled", "fsub_check_admin", "fulfillment_mode", "featured_products",
+            "broadcaster_enabled", "low_stock", "auto_crawler_enabled",
+            "crawler_interval_minutes", "binance_pay_id", "crypto_usdt_trc20",
+            "crypto_usdt_bep20", "support_url", "channel_url", "web_price_tiers",
+            "web_category_multipliers", "web_product_overrides",
+            "web_low_balance_threshold",
+        ]
+        prev_settings = {k: bot.get_setting(k, None) for k in saved_keys}
+        prev_banks = bot.get_bank_accounts()
+        prev_globals = (
+            bot.BINANCE_PAY_ID, bot.CRYPTO_USDT_TRC20, bot.CRYPTO_USDT_BEP20,
+            bot.SUPPORT_URL, bot.CHANNEL_URL, bot.LOW_STOCK,
+        )
+
+        app = web.Application()
+        env = {
+            "CREDITLOG_BACKEND_SECRET": "test-web-secret",
+            "WEB_ADMIN_USERNAME": "owner@creditlog.test",
+            "WEB_ADMIN_PASSWORD": "StrongOwnerPassword123",
+        }
+        with patch.dict(os.environ, env):
+            register_web_routes(app, vars(bot))
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                sec = {"X-CreditLog-Backend-Secret": "test-web-secret"}
+                login_res = await client.post("/api/admin/login", headers=sec, json={
+                    "username": "owner@creditlog.test", "password": "StrongOwnerPassword123",
+                })
+                self.assertEqual(login_res.status, 200)
+                token = (await login_res.json())["token"]
+                auth = {**sec, "Authorization": f"Bearer {token}"}
+
+                # Store, payments, and bot automation settings round-trip
+                post_settings = await client.post("/api/admin/settings", headers=auth, json={
+                    "fulfillment_mode": "manual",
+                    "low_stock": 9,
+                    "support_url": "https://t.me/test_support_desk",
+                    "channel_url": "https://t.me/test_channel_feed",
+                    "binance_pay_id": "99887766",
+                    "crypto_usdt_trc20": "TTestWallet123",
+                    "crypto_usdt_bep20": "0xTestBep20",
+                    "bachs_enabled": True,
+                    "bachs_api_key": "sk_test_keep_me",
+                    "bachs_currency": "NGN",
+                    "fsub_enabled": True,
+                    "fsub_check_admin": True,
+                    "fsub_channels": "@chan1,@chan2",
+                    "broadcaster_enabled": False,
+                    "auto_crawler_enabled": False,
+                    "crawler_interval_minutes": 90,
+                    "bankAccounts": [{"bank_name": "OPay", "account_number": "1234567890", "account_name": "CreditLog Ltd"}],
+                })
+                self.assertEqual(post_settings.status, 200)
+                s_body = (await post_settings.json())["settings"]
+                self.assertEqual(s_body["fulfillment_mode"], "manual")
+                self.assertEqual(s_body["low_stock"], 9)
+                self.assertEqual(s_body["binancePayId"], "99887766")
+                self.assertEqual(s_body["cryptoUsdtTrc20"], "TTestWallet123")
+                self.assertEqual(s_body["auto_crawler_enabled"], "0")
+                self.assertEqual(s_body["crawler_interval_minutes"], 90)
+                self.assertEqual(s_body["fsub_check_admin"], "1")
+                self.assertEqual(len(s_body["bankAccounts"]), 1)
+                self.assertEqual(bot.BINANCE_PAY_ID, "99887766")
+                self.assertEqual(bot.LOW_STOCK, 9)
+
+                # Blank bachs_api_key must not overwrite existing secret unless clear flag is sent
+                keep_res = await client.post("/api/admin/settings", headers=auth, json={"bachs_api_key": ""})
+                self.assertEqual(keep_res.status, 200)
+                self.assertEqual(bot.get_bachs_key(), "sk_test_keep_me")
+                clear_res = await client.post("/api/admin/settings", headers=auth, json={"clear_bachs_api_key": True})
+                self.assertEqual(clear_res.status, 200)
+                self.assertEqual(bot.get_setting("bachs_api_key", ""), "")
+
+                # Reseller tiers, multipliers, overrides persistence
+                res_post = await client.post("/api/admin/reseller/settings", headers=auth, json={
+                    "markupPercent": 35,
+                    "usdToNgnRate": 1620,
+                    "lowBalanceThreshold": 12.5,
+                    "autoFulfill": False,
+                    "priceTiers": [{"id": "tier_1", "label": "Micro", "min": 0, "max": 5, "multiplier": 2.2}],
+                    "categoryMultipliers": {"ai": 1.85, "gaming": 1.45},
+                    "productOverrides": {str(pid): 1.95},
+                })
+                self.assertEqual(res_post.status, 200)
+                with patch.object(bot.supplier_registry, "get_all_balances", new=AsyncMock(return_value={"default": {"balance": 100.0, "currency": "USD"}})):
+                    res_get = await client.get("/api/admin/reseller/status", headers=auth)
+                self.assertEqual(res_get.status, 200)
+                rs = (await res_get.json())["settings"]
+                self.assertEqual(rs["lowBalanceThreshold"], 12.5)
+                self.assertFalse(rs["autoFulfill"])
+                self.assertEqual(rs["priceTiers"][0]["label"], "Micro")
+                self.assertEqual(rs["categoryMultipliers"]["ai"], 1.85)
+                self.assertEqual(rs["productOverrides"][str(pid)], 1.95)
+
+                # Category with guideText + reload_categories
+                cat_res = await client.post("/api/admin/categories", headers=auth, json={
+                    "key": "guide_test_cat", "name": "Guide Test", "icon": "📘", "sortOrder": 99,
+                    "guideText": "Instant redeem instructions for buyers.",
+                })
+                self.assertEqual(cat_res.status, 200)
+                cats = (await cat_res.json())["categories"]
+                match_cat = next(c for c in cats if c["key"] == "guide_test_cat")
+                self.assertEqual(match_cat["guideText"], "Instant redeem instructions for buyers.")
+                self.assertTrue(any(c[0] == "guide_test_cat" for c in bot.CATEGORIES))
+                cat_del = await client.delete("/api/admin/categories?key=guide_test_cat", headers=auth)
+                self.assertEqual(cat_del.status, 200)
+
+                # Custom brand emojis CRUD
+                em_post = await client.post("/api/admin/emojis", headers=auth, json={"key": "testbrand", "emojiId": "5368324170671202286"})
+                self.assertEqual(em_post.status, 200)
+                self.assertTrue(any(e["key"] == "testbrand" for e in (await em_post.json())["emojis"]))
+                em_del = await client.delete("/api/admin/emojis?key=testbrand", headers=auth)
+                self.assertEqual(em_del.status, 200)
+
+                # Bulk discount tiers CRUD
+                bulk_post = await client.post("/api/admin/bulk-tiers", headers=auth, json={"productId": pid, "spec": "10:-$0.05 20:10%"})
+                self.assertEqual(bulk_post.status, 200)
+                b_item = (await bulk_post.json())["item"]
+                self.assertEqual(len(b_item["tiers"]), 2)
+                bulk_del = await client.delete(f"/api/admin/bulk-tiers?productId={pid}", headers=auth)
+                self.assertEqual(bulk_del.status, 200)
+
+                # RBAC + Export checks
+                usr_post = await client.post("/api/admin/users", headers=auth, json={
+                    "username": "mgr@creditlog.test", "password": "ManagerPassword123", "role": "manager",
+                })
+                self.assertEqual(usr_post.status, 200)
+                mgr_login = await client.post("/api/admin/login", headers=sec, json={
+                    "username": "mgr@creditlog.test", "password": "ManagerPassword123",
+                })
+                mgr_auth = {**sec, "Authorization": f"Bearer {(await mgr_login.json())['token']}"}
+                self.assertEqual((await client.get("/api/admin/users", headers=mgr_auth)).status, 403)
+                csv_res = await client.get("/api/admin/export/products.csv", headers=auth)
+                self.assertEqual(csv_res.status, 200)
+                self.assertIn("Bulk Settings Test SKU", await csv_res.text())
+            finally:
+                await client.close()
+                bot.db.execute("DELETE FROM products WHERE id=?", (pid,))
+                bot.db.execute("DELETE FROM web_admins WHERE lower(username) IN ('owner@creditlog.test','mgr@creditlog.test')")
+                bot.db.execute("DELETE FROM categories WHERE key='guide_test_cat'")
+                bot.db.execute("DELETE FROM custom_emojis WHERE key='testbrand'")
+                for k, old in prev_settings.items():
+                    if old is None:
+                        bot.db.execute("DELETE FROM settings WHERE key=?", (k,))
+                    else:
+                        bot.set_setting(k, old)
+                bot.save_bank_accounts(prev_banks)
+                (bot.BINANCE_PAY_ID, bot.CRYPTO_USDT_TRC20, bot.CRYPTO_USDT_BEP20,
+                 bot.SUPPORT_URL, bot.CHANNEL_URL, bot.LOW_STOCK) = prev_globals
+                bot.reload_categories()
+                bot.db.commit()
+
 
 if __name__ == "__main__":
     unittest.main()
